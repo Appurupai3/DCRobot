@@ -4,6 +4,7 @@ bank
 bank/
 bank.json
 leaderboard/
+json/
 *.pyc
 *.pyo
 *.pyd
