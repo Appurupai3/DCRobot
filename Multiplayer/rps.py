@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 from typing import Optional
 
 import discord
@@ -29,17 +28,19 @@ class RPSBattleView(View):
 
     async def record_choice(self, interaction: discord.Interaction, move: str):
         uid = interaction.user.id
-        if uid in self.choices:
+        if not self.match.active or uid in self.choices:
             await interaction.response.send_message("❌ 你已經出拳了！", ephemeral=True)
             return
 
         self.choices[uid] = move
         await interaction.response.send_message(f"✅ 已出拳：{move}", ephemeral=True)
 
-        await self.refresh_prompt()
-
+        if not self.match.active:
+            return
         if len(self.choices) == len(self.match.participants):
             await self.finish_round(interaction)
+        else:
+            await self.refresh_prompt()
 
     async def refresh_prompt(self):
         if not self.message:
@@ -56,18 +57,18 @@ class RPSBattleView(View):
         await self.message.edit(embed=status_embed, view=self)
 
     async def finish_round(self, interaction: Optional[discord.Interaction] = None):
-        if len(self.choices) == len(self.match.participants):
-            await asyncio.sleep(1)
-
-        for child in self.children:
-            child.disabled = True
+        if not self.match.active:
+            return
+        self.match.active = False
+        self.stop()
 
         result_embed = discord.Embed(title="✊✌️✋ 剪刀石頭布", color=discord.Color.teal())
         if not self.choices:
             refund_contributions(self.match)
             result_embed.description = "無人出拳，已退回下注。"
-            if self.message:
-                await self.message.edit(embed=result_embed, view=self)
+            await finalize_battle(
+                self.match, result_embed.description, result_message=self.message, result_embed=result_embed
+            )
             return
 
         move_map = {"rock": "石頭", "paper": "布", "scissors": "剪刀"}
@@ -88,12 +89,7 @@ class RPSBattleView(View):
         payout_text = distribute_winnings(self.match, winners)
         result_embed.add_field(name="結算", value=payout_text, inline=False)
 
-        if self.message:
-            await self.message.edit(embed=result_embed, view=None)
-        elif self.match.message:
-            await self.match.message.channel.send(embed=result_embed)
-
-        await finalize_battle(self.match, payout_text)
+        await finalize_battle(self.match, payout_text, result_message=self.message, result_embed=result_embed)
 
     @discord.ui.button(label="石頭", style=discord.ButtonStyle.secondary, emoji="✊")
     async def rock(self, interaction: discord.Interaction, button: Button):

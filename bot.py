@@ -9,7 +9,8 @@ from typing import Callable, Optional
 import random
 import re
 from dcrbot.battle import BATTLE_GAMES, prepare_battle_lobby
-from dcrbot.achievements import AchievementView, build_achievement_embed, format_achievement_unlock_text, unlock_new_achievement_records
+from dcrbot.achievements import AchievementView, format_achievement_unlock_text, unlock_new_achievement_records
+from dcrbot.game_rules import GameRulesButton, SOLO_RULES, show_game_start
 from dcrbot.bank import BankGuiView, build_bank_gui_payload, move_wallet_to_bank
 from dcrbot.birthfire import launch_birthfire, render_firework_frame, run_birthfire_animation
 from dcrbot.multiplayer import (
@@ -85,11 +86,13 @@ class PayModal(Modal, title='💸 轉帳中心'):
 
 
 class SimplePostGameView(View):
-    def __init__(self, user: discord.User, replay_handler: Callable[[discord.Interaction], object], menu_builder: Callable | None = None):
+    def __init__(self, user: discord.User, replay_handler: Callable[[discord.Interaction], object], menu_builder: Callable | None = None, *, game_name: str):
         super().__init__(timeout=180)
         self.author_id = user.id
         self.replay_handler = replay_handler
         self.menu_builder = menu_builder
+        if game_name in SOLO_RULES:
+            self.add_item(GameRulesButton(game_name, row=0))
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id != self.author_id:
@@ -172,10 +175,11 @@ class EconomyMenu(View):
         embeds, files = build_portfolio_embeds(interaction.user)
         await interaction.followup.send(embeds=embeds, files=files, view=PortfolioStatsView(interaction.user))
 
-    @discord.ui.button(label="Achievement", style=discord.ButtonStyle.secondary, emoji="🏆", row=4, custom_id="economy_achievement")
+    @discord.ui.button(label="成就收藏", style=discord.ButtonStyle.secondary, emoji="🏆", row=4, custom_id="economy_achievement")
     async def achievement_btn(self, interaction: discord.Interaction, button: Button):
         await open_account(interaction.user)
-        await interaction.response.send_message(embed=build_achievement_embed(interaction.user), view=AchievementView(interaction.user), ephemeral=True)
+        view = AchievementView(interaction.user)
+        await interaction.response.send_message(embed=view.build_embed(), view=view, ephemeral=True)
 
 
 async def resolve_basic_bet(
@@ -254,7 +258,7 @@ async def resolve_basic_bet(
             crit_chance=crit_chance,
         )
 
-    post_view = SimplePostGameView(user, replay_handler, build_game_menu)
+    post_view = SimplePostGameView(user, replay_handler, build_game_menu, game_name=game_name)
     final_text = f"{result_text}\n目前錢包餘額：${balance}"
     if achievement_text:
         final_text += f"\n\n{achievement_text}"
@@ -338,14 +342,12 @@ async def resolve_custom_bet(
             "special_20_reward_multiplier": 50 if special_win else 0,
             "dice_first_big_win": 1 if diff > 3 else 0,
             "dice_close_game": 1 if abs(diff) <= 2 else 0,
-            "dice_diff_11_win": 1 if diff == 11 else 0,
             "dice_near_10x_penalty": 1 if enemy_total == 12 and player_total == 3 else 0,
             "dice_total_12_count": (1 if player_total == 12 else 0) + (1 if enemy_total == 12 else 0),
             "dice_total_2_count": (1 if player_total == 2 else 0) + (1 if enemy_total == 2 else 0),
             "dice_half_step_profit": 1 if diff > 0 else 0,
             "dice_win_streak_5": 1 if diff > 0 else 0,
             "dice_loss_streak_6_big": 1 if diff < -4 else 0,
-            "dice_100x_profit": 1 if special_win and amount > 0 else 0,
             "dice_roll_count": 4,
         }
     append_game_record(
@@ -383,11 +385,11 @@ async def resolve_custom_bet(
         final_text = f"{result_text}\n目前錢包餘額：${balance}"
         if achievement_text:
             final_text += f"\n\n{achievement_text}"
-        post_view = SimplePostGameView(user, replay_handler, build_game_menu)
+        post_view = SimplePostGameView(user, replay_handler, build_game_menu, game_name=game_name)
         await asyncio.sleep(1.1)
-        await progress.edit(content=f"{frames[-1]}\n{final_text}", view=post_view)
+        await progress.edit(content=final_text, view=post_view)
     else:
-        post_view = SimplePostGameView(user, replay_handler, build_game_menu)
+        post_view = SimplePostGameView(user, replay_handler, build_game_menu, game_name=game_name)
         final_text = f"{result_text}\n目前錢包餘額：${balance}"
         if achievement_text:
             final_text += f"\n\n{achievement_text}"
@@ -510,13 +512,14 @@ class GameMenu(View):
         resolve_func: Callable[[int, str], tuple[str, int, list[str]]],
         public_result: bool = False,
     ):
-        await interaction.response.send_modal(
-            CustomBetModal(
+        await show_game_start(
+            interaction, game_name, lambda: CustomBetModal(
                 interaction.user,
                 game_name,
                 resolve_func,
                 public_result=public_result,
-            )
+            ),
+            emoji="🎲",
         )
 
     @discord.ui.button(label="骰子決鬥", style=discord.ButtonStyle.primary, emoji="🎲", row=0)
@@ -530,32 +533,32 @@ class GameMenu(View):
 
     @discord.ui.button(label="海盜寶藏", style=discord.ButtonStyle.success, emoji="🏴\u200d☠️", row=0)
     async def pirate_treasure(self, interaction: discord.Interaction, button: Button):
-        await interaction.response.send_modal(PirateTreasureModal(interaction.user, build_game_menu))
+        await show_game_start(interaction, "海盜寶藏", lambda: PirateTreasureModal(interaction.user, build_game_menu), emoji="🏴‍☠️")
 
     @discord.ui.button(label="海盜寶藏2", style=discord.ButtonStyle.danger, emoji="🗺️", row=0)
     async def pirate_treasure2(self, interaction: discord.Interaction, button: Button):
-        await interaction.response.send_modal(PirateTreasure2Modal(interaction.user, build_game_menu))
+        await show_game_start(interaction, "海盜寶藏2", lambda: PirateTreasure2Modal(interaction.user, build_game_menu), emoji="🗺️")
 
     @discord.ui.button(label="打氣球", style=discord.ButtonStyle.danger, emoji="🎈", row=0)
     async def balloon_pump(self, interaction: discord.Interaction, button: Button):
-        await interaction.response.send_modal(BalloonPumpModal(interaction.user, build_game_menu))
+        await show_game_start(interaction, "打氣球", lambda: BalloonPumpModal(interaction.user, build_game_menu), emoji="🎈")
 
     @discord.ui.button(label="賽馬競速", style=discord.ButtonStyle.primary, emoji="🐎", row=1)
     async def horse_race(self, interaction: discord.Interaction, button: Button):
-        await interaction.response.send_modal(HorseRaceModal(interaction.user, build_game_menu))
+        await show_game_start(interaction, "賽馬競速", lambda: HorseRaceModal(interaction.user, build_game_menu), emoji="🐎")
 
     @discord.ui.button(label="解謎挑戰", style=discord.ButtonStyle.success, emoji="🧩", row=1)
     async def puzzle_trial(self, interaction: discord.Interaction, button: Button):
-        await interaction.response.send_modal(PuzzleBetModal(interaction.user, build_game_menu))
+        await show_game_start(interaction, "解謎挑戰", lambda: PuzzleBetModal(interaction.user, build_game_menu), emoji="🧩")
 
     @discord.ui.button(label="拋硬幣挑戰", style=discord.ButtonStyle.danger, emoji="🪙", row=1)
     async def coin_flip_challenge(self, interaction: discord.Interaction, button: Button):
-        await interaction.response.send_modal(CoinFlipChallengeModal(interaction.user, build_game_menu))
+        await show_game_start(interaction, "拋硬幣挑戰", lambda: CoinFlipChallengeModal(interaction.user, build_game_menu), emoji="🪙")
 
     @discord.ui.button(label="數字搜尋者", style=discord.ButtonStyle.primary, emoji="🔢", row=2)
     async def number_searcher(self, interaction: discord.Interaction, button: Button):
         view = NumberSearcherView(interaction.user, build_game_menu)
-        embed, file = view.build_embed_and_file("三個灰色方塊背後藏著隨機三位數字與顏色，購買線索後推理答案！")
+        embed, file = view.build_embed_and_file("選擇倍率，開始搜尋。")
         await interaction.response.send_message(embed=embed, file=file, view=view)
         view.message = await interaction.original_response()
 
@@ -590,80 +593,24 @@ class GameMenu(View):
         embeds, files = build_portfolio_embeds(interaction.user)
         await interaction.followup.send(embeds=embeds, files=files, view=PortfolioStatsView(interaction.user))
 
-    @discord.ui.button(label="Achievement", style=discord.ButtonStyle.secondary, emoji="🏆", row=4)
+    @discord.ui.button(label="成就收藏", style=discord.ButtonStyle.secondary, emoji="🏆", row=4)
     async def achievement(self, interaction: discord.Interaction, button: Button):
         await open_account(interaction.user)
-        await interaction.response.send_message(embed=build_achievement_embed(interaction.user), view=AchievementView(interaction.user), ephemeral=True)
+        view = AchievementView(interaction.user)
+        await interaction.response.send_message(embed=view.build_embed(), view=view, ephemeral=True)
 
 
 def build_game_menu(user: discord.User):
-    embed = discord.Embed(title="🎮 經濟遊戲大廳", description="選擇遊戲，下注挑戰風險，衝高你的金幣！", color=discord.Color.gold())
-    embed.add_field(
-        name="玩法",
-        value=(
-            "每款遊戲都有不同的賠率與風險，可自由輸入下注金額，\n"
-            "成功會返還本金並給予額外收益，失敗則會失去本金且可能被追加處罰。"
-        ),
-        inline=False,
+    embed = discord.Embed(
+        title="🎮 單人遊戲", description="選擇遊戲。", color=discord.Color.blurple(),
     )
     return {"embed": embed, "view": GameMenu(user), "ephemeral": False}
 
 
-
-
 def build_game_help_embed() -> discord.Embed:
-    embed = discord.Embed(title="ℹ️ 遊戲說明", color=discord.Color.blurple())
-    embed.add_field(
-        name="🎲 骰子決鬥",
-        value="玩家與敵方各擲兩顆骰子，20 倍特例：你的 12 打敗對手 2 可拿 50 倍，反之受 10 倍懲罰；其餘依差值×0.5 決定收益或損失，平手退回本金。",
-        inline=False,
-    )
-    embed.add_field(
-        name="🏴‍☠️ 單人猜字：海盜寶藏",
-        value="從 words 分類題庫抽出英文單字，先給一段故事提示類別；每次猜一個字母，錯 6 次會被推下跳板扣錢，猜出單字返還本金並依錯誤數給獎勵。",
-        inline=False,
-    )
-    embed.add_field(
-        name="🗺️ 單人猜字：海盜寶藏2",
-        value="玩法、下注、分類故事提示與海盜寶藏相同，但使用 Pillow 顯示玩家被吊在海面上，右下角有加大鯊魚等著吃，失敗時會呈現碎片狀。",
-        inline=False,
-    )
-    embed.add_field(
-        name="🧩 解謎挑戰 (2A2B)",
-        value="下注後獲得 4 位不重複密碼，共 8 次機會猜中；A 表示數字與位置正確，B 表示數字正確但位置錯，次數越高獎勵倍率逐步下降。",
-        inline=False,
-    )
-    embed.add_field(
-        name="🐎 賽馬競速",
-        value="選擇 1~3 號馬匹觀看動態賽況，押中隨機贏取約 1.8~3.2 倍獎勵，落敗則僅追回 20% 安慰金。",
-        inline=False,
-    )
-    embed.add_field(
-        name="🎈 打氣球挑戰",
-        value="下注後用「打氣」按鈕讓你的頭像越變越大；爆炸機率從 15% 慢慢增加到 33%，爆炸會追加從 0 倍指數上升到 10 倍的醫藥費；可隨時按「結束打氣」領取目前倍率，最多成功打氣 11 次可贏 500 倍獎金。",
-        inline=False,
-    )
-    embed.add_field(
-        name="🔢 數字搜尋者",
-        value="啟動後會產生三位 0~9 隨機數字，每位背後都有黃/綠/藍顏色。可先用下拉選單選擇 1/5/10/50/100 倍或自訂倍率；費用與猜中獎金會跟著倍率放大，結束後可檢視紀錄、再來一次或返回主畫面。",
-        inline=False,
-    )
-    embed.add_field(
-        name="🔢 數字搜尋者2",
-        value="玩法與數字搜尋者相同，但新增 N0~N15 難度解鎖。後續難度會提高隨機線索/猜測費用、加入雜訊攻擊、紫色、圖形線索、N8 額外規格猜測，以及 N10+ 負面詞條、N11 複合顏色與 N15 蝕刻章挑戰。",
-        inline=False,
-    )
-    embed.add_field(
-        name="🎯 特戰棋盤：1v3",
-        value="15x13 棋盤式對戰，選 3 技能對抗三名 AI，兩名守點、一名右下支援；下包後撐過 10 回合或擊殺敵人即可獲勝。",
-        inline=False,
-    )
-    embed.add_field(
-        name="🪙 拋硬幣挑戰",
-        value="下注後選 3 個正反面組合。系統會決定 AI 或玩家先選；AI 先選時會隨機產生組合，玩家先選時 AI 會把玩家第 2 枚反轉放第 1 枚，再接玩家第 1、2 枚。系統會連續投硬幣，誰的 3 連組合先出現誰獲勝，玩家勝利可拿 3 倍下注。",
-        inline=False,
-    )
-    embed.set_footer(text="所有遊戲需先輸入下注金額，請確認錢包餘額充足！")
+    embed = discord.Embed(title="📖 單人遊戲規則", color=discord.Color.blurple())
+    for name, rules in SOLO_RULES.items():
+        embed.add_field(name=name, value=rules, inline=False)
     return embed
 
 

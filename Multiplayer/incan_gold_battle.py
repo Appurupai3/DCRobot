@@ -13,6 +13,7 @@ from Multiplayer.incan_gold import (
     render_incan_scene,
 )
 from dcrbot.battle import BattleMatch
+from dcrbot.game_rules import GameRulesButton
 from Multiplayer.shared import (
     _get_bot_client,
     distribute_winnings,
@@ -75,11 +76,6 @@ class IncanGoldBattleView(View):
         active_mentions = "、".join(f"<@{uid}>" for uid in self.game.active_players) or "無"
         embed = discord.Embed(
             title=f"💎 印加寶藏｜第 {self.game.round_number}/5 回合",
-            description=(
-                "每個回合所有活人選擇：**前進** 或 **回到帳篷**。\n"
-                "前進會翻 1 張卡；寶石會平均分給洞內活人，餘數留在地上。\n"
-                "回帳篷會把背包寶石帶回，並與同時回去的人平分地上寶石；神器只有單獨回帳篷才能帶走。"
-            ),
             color=discord.Color.gold(),
         )
         embed.add_field(name="洞內活人", value=active_mentions, inline=False)
@@ -109,15 +105,15 @@ class IncanGoldBattleView(View):
             confirm_button.callback = self.confirm_next_round_pressed
             self.add_item(confirm_button)
             self.add_item(treasure_button)
-            return
-
-        advance_button = Button(label="前進", style=discord.ButtonStyle.primary, emoji="➡️")
-        return_button = Button(label="回到帳篷", style=discord.ButtonStyle.success, emoji="⛺")
-        advance_button.callback = self.advance_pressed
-        return_button.callback = self.return_to_tent_pressed
-        self.add_item(advance_button)
-        self.add_item(return_button)
-        self.add_item(treasure_button)
+        else:
+            advance_button = Button(label="前進", style=discord.ButtonStyle.primary, emoji="➡️")
+            return_button = Button(label="回到帳篷", style=discord.ButtonStyle.success, emoji="⛺")
+            advance_button.callback = self.advance_pressed
+            return_button.callback = self.return_to_tent_pressed
+            self.add_item(advance_button)
+            self.add_item(return_button)
+            self.add_item(treasure_button)
+        self.add_item(GameRulesButton(self.match.game_key, multiplayer=True))
 
     async def refresh_message(self) -> None:
         self.sync_controls()
@@ -148,17 +144,23 @@ class IncanGoldBattleView(View):
             await interaction.response.edit_message(embed=self.build_status_embed(), attachments=[self.render_file()], view=self)
 
     async def finish_game(self, winners: list[int], detail_text: str) -> None:
+        if not self.match.active:
+            return
+        self.match.active = False
         for child in self.children:
             child.disabled = True
         payout_text = distribute_winnings(self.match, winners)
-        self.match.active = False
         result_embed = discord.Embed(title="💎 印加寶藏結果", color=discord.Color.gold())
         result_embed.add_field(name="探險結算", value=detail_text or self.game.result_text(), inline=False)
         result_embed.add_field(name="結算", value=payout_text, inline=False)
-        if self.message:
-            await self.message.edit(embed=self.build_status_embed(), attachments=[self.render_file()], view=None)
-            await self.message.channel.send(embed=result_embed)
-        await finalize_battle(self.match, payout_text)
+        self.stop()
+        file = self.render_file() if self.message else None
+        if file:
+            result_embed.set_image(url=f"attachment://{file.filename}")
+        await finalize_battle(
+            self.match, payout_text, result_message=self.message, result_embed=result_embed,
+            attachments=[file] if file else None,
+        )
 
     async def advance_pressed(self, interaction: discord.Interaction):
         await self.record_choice(interaction, "advance")

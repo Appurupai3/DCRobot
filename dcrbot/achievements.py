@@ -6,18 +6,27 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Callable
 
 import discord
 from discord.ui import View
 
-from Multiplayer.games import BATTLE_GAMES
+from Multiplayer.games import BATTLE_GAME_EMOJIS, BATTLE_GAMES
 from dcrbot.storage import load_data, summarize_game_records
 
 
-StatCheck = Callable[[dict], bool]
 ACHIEVEMENT_RECORD_PATH = Path("json") / "achievements.json"
 LEGACY_ACHIEVEMENT_RECORD_PATH = Path("leaderboard") / "info" / "achievements.json"
+
+
+@dataclass(frozen=True)
+class GoalProgress:
+    complete: bool
+    text: str
+
+
+StatCheck = Callable[[dict], GoalProgress]
 
 
 @dataclass(frozen=True)
@@ -34,65 +43,96 @@ class Achievement:
     icon: str
     title: str
     description: str
-    check: StatCheck
+    check: StatCheck | None
+    prerequisites: tuple[str, ...] = ()
 
     @property
     def key(self) -> str:
         return self.title
 
+    def progress(self, stats: dict, records: dict) -> GoalProgress:
+        if self.check is not None:
+            return self.check(stats)
+        return _target_progress(sum(key in records for key in self.prerequisites), len(self.prerequisites))
+
+
+def _number(value: int | float) -> str:
+    return f"{value:,.2f}".rstrip("0").rstrip(".") if isinstance(value, float) else f"{value:,}"
+
+
+def _target_progress(value: int | float, target: int | float) -> GoalProgress:
+    return GoalProgress(value >= target, f"{_number(value)} / {_number(target)}")
+
+
+def _stat(key: str, target: int) -> StatCheck:
+    return lambda stats: _target_progress(int(stats.get(key, 0) or 0), target)
+
 
 def _plays(n: int) -> StatCheck:
-    return lambda s: int(s.get("plays", 0) or 0) >= n
+    return _stat("plays", n)
 
 
 def _wins(n: int) -> StatCheck:
-    return lambda s: int(s.get("wins", 0) or 0) >= n
+    return _stat("wins", n)
 
 
 def _profit(n: int) -> StatCheck:
-    return lambda s: int(s.get("total_delta", 0) or 0) >= n
+    return _stat("total_delta", n)
 
 
 def _best(n: int) -> StatCheck:
-    return lambda s: s.get("max_profit") is not None and int(s.get("max_profit", 0) or 0) >= n
+    return _stat("max_profit", n)
 
 
 def _losses(n: int) -> StatCheck:
-    return lambda s: int(s.get("losses", 0) or 0) >= n
+    return _stat("losses", n)
+
+
+def _extras(stats: dict) -> dict:
+    extra = stats.get("extra")
+    return extra if isinstance(extra, dict) else {}
 
 
 def _extra(key: str, n: int | float) -> StatCheck:
-    return lambda s: float((s.get("extra") if isinstance(s.get("extra"), dict) else {}).get(key, 0) or 0) >= float(n)
+    return lambda stats: _target_progress(float(_extras(stats).get(key, 0) or 0), n)
 
 
 def _highest_clear(n: int) -> StatCheck:
-    def check(s: dict) -> bool:
-        extra = s.get("extra") if isinstance(s.get("extra"), dict) else {}
-        if "highest_cleared_difficulty" not in extra:
-            return False
-        return int(extra.get("highest_cleared_difficulty", 0) or 0) >= n
+    def check(stats: dict) -> GoalProgress:
+        highest = _extras(stats).get("highest_cleared_difficulty")
+        if highest is None:
+            return GoalProgress(False, f"尚未通關 · 目標 N{n}")
+        return GoalProgress(int(highest) >= n, f"最高 N{int(highest)} · 目標 N{n}")
 
     return check
 
 
 def _unlocked(n: int) -> StatCheck:
-    return lambda s: int(s.get("unlocked_level", 0) or 0) >= n
+    def check(stats: dict) -> GoalProgress:
+        level = int(stats.get("unlocked_level", 0) or 0)
+        return GoalProgress(level >= n, f"已開放 N{level} · 目標 N{n}")
+
+    return check
 
 
 def _win_rate(percent: float, min_plays: int) -> StatCheck:
-    def check(s: dict) -> bool:
-        plays = int(s.get("plays", 0) or 0)
-        return plays >= min_plays and int(s.get("wins", 0) or 0) / max(1, plays) * 100 >= percent
+    def check(stats: dict) -> GoalProgress:
+        plays = int(stats.get("plays", 0) or 0)
+        win_rate = int(stats.get("wins", 0) or 0) / max(1, plays) * 100
+        return GoalProgress(
+            plays >= min_plays and win_rate >= percent,
+            f"{plays:,} / {min_plays:,} 場 · {_number(win_rate)}% / {_number(percent)}%",
+        )
 
     return check
 
 
 def _total_bet(n: int) -> StatCheck:
-    return lambda s: int(s.get("total_bet", 0) or 0) >= n
+    return _stat("total_bet", n)
 
 
 def _even(n: int) -> StatCheck:
-    return lambda s: int(s.get("evens", 0) or 0) >= n
+    return _stat("evens", n)
 
 
 def _base(game_word: str) -> list[Achievement]:
@@ -121,11 +161,24 @@ def _base(game_word: str) -> list[Achievement]:
 
 
 def _any_extra(keys: tuple[str, ...], n: int | float = 1) -> StatCheck:
-    return lambda s: any(_extra(key, n)(s) for key in keys)
+    return lambda stats: _target_progress(max(float(_extras(stats).get(key, 0) or 0) for key in keys), n)
 
 
 def _all_extra(keys: tuple[str, ...], n: int | float = 1) -> StatCheck:
-    return lambda s: all(_extra(key, n)(s) for key in keys)
+    return _all_goals(*(_extra(key, n) for key in keys))
+
+
+def _all_goals(*checks: StatCheck) -> StatCheck:
+    def check(stats: dict) -> GoalProgress:
+        done = sum(condition(stats).complete for condition in checks)
+        return GoalProgress(done == len(checks), f"條件達成 {done} / {len(checks)}")
+
+    return check
+
+
+def _break_even(stats: dict) -> GoalProgress:
+    delta = int(stats.get("total_delta", 0) or 0)
+    return GoalProgress(delta == 0, f"累計盈虧 ${delta:,} / $0")
 
 
 ACHIEVEMENTS: dict[str, list[Achievement]] = {
@@ -134,10 +187,10 @@ ACHIEVEMENTS: dict[str, list[Achievement]] = {
         Achievement("🤝", "平分秋色", "累計達成 5 次平手並退回本金。稱號：握手言和", _even(5)),
         Achievement("🪙", "微薄之利", "贏得一次點數差僅為 1 的對決。稱號：險勝", _extra("dice_diff_1_win", 1)),
         Achievement("🌈", "壓倒性勝利", "贏得一次點數差高達 10 以上的對決。稱號：氣勢如虹", _extra("dice_diff_10_win", 1)),
-        Achievement("📉", "大起大落", "累計出現一場大勝與一場大敗（以差值 6+ 記錄）。稱號：心臟大顆", lambda s: _extra("dice_big_win", 1)(s) and _extra("dice_big_loss", 1)(s)),
-        Achievement("✨", "傳奇掠奪者", "觸發 20 倍特例：用 12 痛擊對手的 2。稱號：【天選之人】", _extra("special_20_win_count", 1)),
-        Achievement("🕳️", "深淵凝視", "觸發 20 倍特例懲罰：自己的 2 被對手的 12 粉碎。稱號：【悲慘世界】", _extra("special_20_loss_count", 1)),
-        Achievement("🍀", "幸運女神的微笑", "累計透過 20 倍特例賺取超過 500 倍收益。稱號：莊家殺手", _extra("special_20_reward_multiplier", 500)),
+        Achievement("📉", "大起大落", "累計出現一場大勝與一場大敗（以差值 6+ 記錄）。稱號：心臟大顆", _all_goals(_extra("dice_big_win", 1), _extra("dice_big_loss", 1))),
+        Achievement("✨", "傳奇掠奪者", "用 12 點擊敗對手的 2 點，獲得 50 倍獎勵。稱號：【天選之人】", _extra("special_20_win_count", 1)),
+        Achievement("🕳️", "深淵凝視", "以 2 點敗給對手的 12 點，觸發 10 倍額外懲罰。稱號：【悲慘世界】", _extra("special_20_loss_count", 1)),
+        Achievement("🍀", "幸運女神的微笑", "透過 50 倍特例累計取得至少 500 倍收益。稱號：莊家殺手", _extra("special_20_reward_multiplier", 500)),
         Achievement("📊", "這就是數學", "累計進行 100 場骰子決鬥。稱號：統計學家", _plays(100)),
         Achievement("🧊", "不賺不賠", "累計 3 次平手。稱號：絕對零度", _even(3)),
     ],
@@ -196,9 +249,9 @@ ACHIEVEMENTS["骰子決鬥"] += [
     Achievement("🚪", "開門大吉", "第一把對決就以點數差 >3 獲勝。稱號：好的開始", _extra("dice_first_big_win", 1)),
     Achievement("😵", "大意失荊州", "大比分領先期望下被逆轉。稱號：大意了", _extra("dice_big_loss", 1)),
     Achievement("🎛️", "穩健流派", "連續 5 場差值都在 ±2 內。稱號：控盤大師", _extra("dice_close_game", 5)),
-    Achievement("🪓", "差值極值", "贏得點數差剛好 11 的對決。稱號：降維打擊", _extra("dice_diff_11_win", 1)),
+    Achievement("🪓", "差值極值", "以最大點數差 10 點贏得一場對決。稱號：降維打擊", _extra("dice_diff_10_win", 1)),
     Achievement("🍀", "命運的微笑", "連續 3 場贏得最高上限收益。稱號：幸運星", _extra("dice_diff_10_win", 3)),
-    Achievement("⚖️", "天平兩端", "至少 50 場且總盈虧回到 0。稱號：絕對中立", lambda s: _plays(50)(s) and int(s.get("total_delta", 0) or 0) == 0),
+    Achievement("⚖️", "天平兩端", "至少 50 場且總盈虧回到 0。稱號：絕對中立", _all_goals(_plays(50), _break_even)),
     Achievement("😮‍💨", "死裡逃生", "差點觸發 10 倍懲罰。稱號：擦汗", _extra("dice_near_10x_penalty", 1)),
     Achievement("🪨", "幸運滾石", "累計投出 50 次 12 點。稱號：滿點狂熱", _extra("dice_total_12_count", 50)),
     Achievement("✝️", "黃金交叉", "輸掉 X 後下一把剛好贏回 X。稱號：完美對沖", _extra("dice_hedge_pair", 1)),
@@ -210,9 +263,9 @@ ACHIEVEMENTS["骰子決鬥"] += [
     Achievement("🔥", "連擊大師", "達成 5 連勝。稱號：戰神", _extra("dice_win_streak_5", 1)),
     Achievement("🧗", "永不言棄", "10 倍懲罰後下一把 50 倍收益。稱號：絕地反擊", _extra("dice_punish_then_jackpot", 1)),
     Achievement("🎲", "骰子狂熱", "總計擲出 1000 顆骰子。稱號：骰子不離手", _extra("dice_roll_count", 1000)),
-    Achievement("😭", "莊家流眼淚", "單局贏取超過 100 倍收益。稱號：賭神", _extra("dice_100x_profit", 1)),
+    Achievement("😭", "莊家流眼淚", "累計 2 次獲得單局 50 倍獎勵。稱號：賭神", _extra("special_20_win_count", 2)),
     Achievement("🎁", "慈善家", "連續 6 把輸且差值皆大於 4。稱號：送財童子", _extra("dice_loss_streak_6_big", 1)),
-    Achievement("👑", "至高榮譽", "同時解鎖傳奇掠奪者與深淵凝視。稱號：命運的主宰", lambda s: _extra("special_20_win_count", 1)(s) and _extra("special_20_loss_count", 1)(s)),
+    Achievement("👑", "至高榮譽", "同時解鎖傳奇掠奪者與深淵凝視。稱號：命運的主宰", _all_goals(_extra("special_20_win_count", 1), _extra("special_20_loss_count", 1))),
 ]
 
 ACHIEVEMENTS["海盜寶藏2"] += [Achievement("🏴‍☠️", name, desc, check) for name, desc, check in [
@@ -222,7 +275,7 @@ ACHIEVEMENTS["海盜寶藏2"] += [Achievement("🏴‍☠️", name, desc, check
     ("碎片收集者", "累積 1000 片死亡碎片。稱號：拼圖大師", _losses(63)), ("水手長認證", "連勝 3 場高難故事。稱號：資深水手", _wins(3)),
     ("秒殺對局", "30 秒內猜出單字。稱號：速讀狂人", _extra("pirate_fast_win", 1)), ("這字真臭", "含 X/Z/Q 冷門字母且通關。稱號：冷門知識王", _extra("pirate_rare_letter_win", 1)),
     ("海面漫步", "被吊著累計 1 小時。稱號：耐力驚人", _plays(60)), ("鯊魚減肥日記", "連續 4 場完美通關。稱號：護航專家", _extra("pirate_perfect_win", 4)),
-    ("分類專家", "通關多個故事分類。稱號：全知讀者", _extra("pirate_category_clear", 10)), ("一字千金", "高額下注完美通關。稱號：豪門海盜", lambda s: _extra("pirate_perfect_win", 1)(s) and _best(5000)(s)),
+    ("分類專家", "通關多個故事分類。稱號：全知讀者", _extra("pirate_category_clear", 10)), ("一字千金", "高額下注完美通關。稱號：豪門海盜", _all_goals(_extra("pirate_perfect_win", 1), _best(5000))),
     ("字母陷阱", "同坑跌兩次。稱號：同坑跌兩次", _extra("pirate_repeat_trap", 1)), ("教科書式通關", "母音順序開局並通關。稱號：學院派", _extra("pirate_vowel_opening_win", 1)),
     ("最後的晚餐", "第 5 錯時查看提示。稱號：臨終遺言", _extra("pirate_wrong_total", 5)), ("逆風翻盤", "錯 4 字母後成功。稱號：鯊口生還", _extra("pirate_wrong_4_win", 1)),
     ("航海傳奇", "累計通關 200 次。稱號：加勒比之王", _wins(200)), ("鯊魚的怨念", "10 分鐘無操作。稱號：釣魚執法", _extra("pirate_timeout_10m", 1)),
@@ -237,7 +290,7 @@ ACHIEVEMENTS["解謎挑戰"] += [Achievement("🧠", name, desc, check) for name
     ("完美絕緣", "連續兩局第一發 0A0B。稱號：乾淨溜溜", _extra("puzzle_0a0b", 2)), ("中流砥柱", "第 4 次成功。稱號：黃金分割", _extra("puzzle_solve_attempt_4", 1)),
     ("數字矩陣", "累計使用 1000 個數字。稱號：數值狂熱", _extra("puzzle_digit_used_total", 1000)), ("全場焦點", "獲得 1A3B。稱號：差點就對了", _extra("puzzle_1a3b", 1)),
     ("理智線斷裂", "3A 優勢下最後猜錯。稱號：痛失好局", _extra("puzzle_3a_final_loss", 1)), ("密碼守門員", "連續 10 場成功。稱號：不破之牆", _wins(10)),
-    ("盲點清除者", "0A0B 後下一次 2A2B。稱號：情報最大化", _extra("puzzle_0a0b_then_2a2b", 1)), ("資本家破譯", "高額下注 4 次內通關。稱號：高風險高回報", lambda s: _extra("puzzle_solve_within_5", 1)(s) and _best(5000)(s)),
+    ("盲點清除者", "0A0B 後下一次 2A2B。稱號：情報最大化", _extra("puzzle_0a0b_then_2a2b", 1)), ("資本家破譯", "高額下注 4 次內通關。稱號：高風險高回報", _all_goals(_extra("puzzle_solve_within_5", 1), _best(5000))),
     ("終極密碼", "猜中包含 0 和 9 的密碼。稱號：兩極通吃", _extra("puzzle_extreme_secret_win", 1)), ("圖靈傳人", "累計通關 150 次。稱號：機械腦袋", _wins(150)),
 ]]
 
@@ -261,7 +314,7 @@ ACHIEVEMENTS["打氣球"] += [Achievement("🎈", name, desc, check) for name, d
     ("半途而廢", "低於 18% 風險收手 3 次。稱號：安全第一", _extra("balloon_cashout_low_risk", 3)), ("天空才是極限", "打氣 10 次後收手。稱號：扼腕嘆息", _extra("balloon_cashout_10", 1)),
     ("保險公司在哭泣", "醫藥費低於總收益 5%。稱號：幸運規避", _extra("cashout_total", 1)), ("一擊即炸", "第 1 次打氣直接爆炸。稱號：天譴開局", _extra("balloon_first_pump_burst", 1)),
     ("膨脹美學", "頭像遮住半個螢幕。稱號：遮天蔽日", _extra("balloon_cashout_8", 1)), ("貪婪的代價", "9 次後貪心爆炸。稱號：人財兩空", _extra("balloon_burst_after_9", 1)),
-    ("穩健收割", "結束打氣總獎金突破 3000 倍。稱號：氣球大亨", _extra("cashout_total", 3000)), ("醫學奇蹟", "高醫藥費爆炸後通關。稱號：起死回生", lambda s: _extra("medical_fee_8x_count", 2)(s) and _extra("cashout_500x_count", 1)(s)),
+    ("穩健收割", "結束打氣總獎金突破 3000 倍。稱號：氣球大亨", _extra("cashout_total", 3000)), ("醫學奇蹟", "高醫藥費爆炸後通關。稱號：起死回生", _all_goals(_extra("medical_fee_8x_count", 2), _extra("cashout_500x_count", 1))),
     ("打氣筒冒煙", "5 秒內點擊 6 次。稱號：瘋狂抽真空", _extra("pump_total", 6)), ("安全著陸", "30% 風險時收手。稱號：見好就收", _extra("balloon_cashout_30_percent", 1)),
     ("氣球終結者", "點破 50 個氣球。稱號：爆破專家", _losses(50)), ("黃金十一次", "第二次達成 11 次成功。稱號：氣球之神", _extra("cashout_500x_count", 2)),
     ("預算赤字", "醫藥費造成破產邊緣。稱號：破產邊緣", _extra("medical_fee_multiplier_total", 100)), ("心理戰大師", "33% 爆炸率仍成功。稱號：鋼鐵神經", _extra("pump_30_percent_survive", 1)),
@@ -277,7 +330,7 @@ ACHIEVEMENTS["拋硬幣挑戰"] = [Achievement("🪙", name, desc, check) for na
     ("先手狂人", "連續 5 場玩家先選。稱號：奪刀在手", _extra("coin_player_first", 5)), ("後手逆襲", "AI 先選連續 5 場玩家全勝。稱號：後發制人", _extra("coin_ai_first_player_win", 5)),
     ("擦肩而過", "差一枚就贏。稱號：遺憾空手", _extra("coin_near_miss", 1)), ("硬幣收藏家", "參與 100 場。稱號：歐幣玩家", _plays(100)),
     ("極速運轉", "2 秒內結束。稱號：效率至上", _extra("coin_fast_player_win", 1)), ("直覺失靈", "遭遇 4 連敗。稱號：玄不救非", _losses(4)),
-    ("幸運幣之魂", "資產只剩一把時翻盤。稱號：賭徒的末路", _extra("coin_all_in_comeback", 1)), ("硬幣之主", "同時解鎖反制反制與外掛制裁者。稱號：【概率代行者】", lambda s: _extra("coin_counter_win", 1)(s) and _extra("coin_counter_loss", 1)(s)),
+    ("幸運幣之魂", "資產只剩一把時翻盤。稱號：賭徒的末路", _extra("coin_all_in_comeback", 1)), ("硬幣之主", "同時解鎖反制反制與外掛制裁者。稱號：【概率代行者】", _all_goals(_extra("coin_counter_win", 1), _extra("coin_counter_loss", 1))),
 ]]
 
 _ns2_requested = [
@@ -319,7 +372,7 @@ _ns2_requested = [
     ("🧾", "精準控帳", "通關時剩餘猜測費用剛好為 0。", _extra("zero_budget_clear", 1)),
     ("🆘", "絕境逢生", "剩最後一次猜測機會時通關。", _extra("last_guess_clear", 1)),
     ("🥶", "冷酷邏輯", "N12+ 不犯邏輯錯誤通關。", _extra("clean_logic_n12_clear", 1)),
-    ("🌀", "混亂主宰", "雜訊與負面詞條雙重拉滿獲勝。", lambda s: _extra("noise_clear", 1)(s) and _any_extra(("negative_clear_數字通膨", "negative_clear_延遲線索", "negative_clear_通訊不良", "negative_clear_古老枷鎖"))(s)),
+    ("🌀", "混亂主宰", "雜訊與負面詞條雙重拉滿獲勝。", _all_goals(_extra("noise_clear", 1), _any_extra(("negative_clear_數字通膨", "negative_clear_延遲線索", "negative_clear_通訊不良", "negative_clear_古老枷鎖")))),
     ("💸", "破產邊緣", "因猜測費用不足而失敗。", _extra("budget_fail", 1)),
     ("🏅", "【蝕刻章：初試真金】", "首次踏入 N15 蝕刻章挑戰關卡。", _unlocked(15)),
     ("🛡️", "【蝕刻章：鋼鐵意志】", "不觸發雜訊清除道具通關 N15。", _extra("n15_clear_count", 1)),
@@ -330,9 +383,14 @@ _ns2_requested = [
     ("🌠", "【鍍金蝕刻章：造物主】", "未錯、無雜訊、滿血通關 N15。", _extra("n15_perfect_clear", 1)),
     ("🏁", "搜尋終焉", "累計通關 N15 難度 10 次。", _extra("n15_clear_count", 10)),
     ("🔢", "數字刻印", "N15 中累積猜對 50 次額外規格。", _extra("n15_extra_success", 50)),
-    ("🎖️", "【大滿貫蝕刻章：全能智者】", "解鎖其餘所有 49 個數字搜尋者2成就。", _highest_clear(15)),
 ]
 ACHIEVEMENTS["數字搜尋者2"] = [Achievement(icon, title, desc, check) for icon, title, desc, check in _ns2_requested]
+ACHIEVEMENTS["數字搜尋者2"].append(
+    Achievement(
+        "🎖️", "【大滿貫蝕刻章：全能智者】", "解鎖其餘所有數字搜尋者2成就。", None,
+        prerequisites=tuple(achievement.key for achievement in ACHIEVEMENTS["數字搜尋者2"]),
+    )
+)
 
 for battle in BATTLE_GAMES.values():
     battle_name = f"多人遊戲：{battle['name']}"
@@ -346,59 +404,41 @@ def _load_achievement_records() -> dict:
     try:
         with record_path.open("r", encoding="utf-8") as f:
             data = json.load(f)
-    except (json.JSONDecodeError, OSError):
+    except FileNotFoundError:
         return {}
-    return data if isinstance(data, dict) else {}
+    if not isinstance(data, dict):
+        raise ValueError(f"Invalid achievement record file: {record_path}")
+    return data
 
 
 def _save_achievement_records(records: dict) -> None:
     ACHIEVEMENT_RECORD_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with ACHIEVEMENT_RECORD_PATH.open("w", encoding="utf-8") as f:
-        json.dump(records, f, indent=4, ensure_ascii=False)
+    with NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=ACHIEVEMENT_RECORD_PATH.parent, delete=False
+    ) as file:
+        temp_path = Path(file.name)
+        try:
+            json.dump(records, file, indent=4, ensure_ascii=False)
+            file.close()
+            temp_path.replace(ACHIEVEMENT_RECORD_PATH)
+        finally:
+            file.close()
+            temp_path.unlink(missing_ok=True)
 
 
-def sync_user_achievement_records(uid: str, summary: dict[str, dict]) -> dict:
-    """Persist newly unlocked achievements to json/achievements.json."""
-
+def _sync_achievement_records(
+    uid: str, summary: dict[str, dict], game_name: str | None = None
+) -> tuple[dict, list[AchievementUnlock]]:
     records = _load_achievement_records()
-    user_records = records.setdefault(str(uid), {})
+    user_records = records.get(str(uid), {})
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    changed = False
-    for game_name, achievements in ACHIEVEMENTS.items():
-        stats = summary.get(game_name, {})
-        game_records = user_records.setdefault(game_name, {})
-        for achievement in achievements:
-            if achievement.key in game_records or not achievement.check(stats):
-                continue
-            game_records[achievement.key] = {
-                "title": achievement.title,
-                "description": achievement.description,
-                "icon": achievement.icon,
-                "unlocked_at": now,
-            }
-            changed = True
-    if changed:
-        _save_achievement_records(records)
-    return user_records
-
-
-def unlock_new_achievement_records(uid: str, game_name: str | None = None) -> list[AchievementUnlock]:
-    """Evaluate achievements, persist new unlocks, and return only newly earned ones."""
-
-    summary = summarize_game_records(load_data(), str(uid))
-    records = _load_achievement_records()
-    user_records = records.setdefault(str(uid), {})
-    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    changed = False
     new_unlocks: list[AchievementUnlock] = []
-    games = {game_name: ACHIEVEMENTS.get(game_name, [])} if game_name else ACHIEVEMENTS
+    games = ACHIEVEMENTS if game_name is None else {game_name: ACHIEVEMENTS.get(game_name, [])}
     for current_game, achievements in games.items():
-        if not achievements:
-            continue
         stats = summary.get(current_game, {})
-        game_records = user_records.setdefault(current_game, {})
+        game_records = user_records.get(current_game, {})
         for achievement in achievements:
-            if achievement.key in game_records or not achievement.check(stats):
+            if achievement.key in game_records or not achievement.progress(stats, game_records).complete:
                 continue
             game_records[achievement.key] = {
                 "title": achievement.title,
@@ -407,70 +447,242 @@ def unlock_new_achievement_records(uid: str, game_name: str | None = None) -> li
                 "unlocked_at": now,
             }
             new_unlocks.append(AchievementUnlock(current_game, achievement.title, achievement.description, achievement.icon, now))
-            changed = True
-    if changed:
+            user_records[current_game] = game_records
+    if new_unlocks:
+        records[str(uid)] = user_records
         _save_achievement_records(records)
-    return new_unlocks
+    return user_records, new_unlocks
+
+
+def sync_user_achievement_records(uid: str, summary: dict[str, dict]) -> dict:
+    records, _ = _sync_achievement_records(uid, summary)
+    return records
+
+
+def unlock_new_achievement_records(uid: str, game_name: str | None = None) -> list[AchievementUnlock]:
+    """Persist newly earned achievements and return them for the game result."""
+    if game_name is not None and game_name not in ACHIEVEMENTS:
+        return []
+    summary = summarize_game_records(load_data(), str(uid))
+    _, unlocks = _sync_achievement_records(uid, summary, game_name)
+    return unlocks
 
 
 def format_achievement_unlock_text(unlocks: list[AchievementUnlock]) -> str:
     if not unlocks:
         return ""
-    lines = ["🏆 **成就解鎖！**"]
-    for unlock in unlocks[:5]:
-        lines.append(f"{unlock.icon} **{unlock.title}**｜{unlock.description}")
-    if len(unlocks) > 5:
-        lines.append(f"…另外還有 {len(unlocks) - 5} 個成就已寫入 Achievement 頁面。")
+    lines = [f"🏆 **新解鎖 {len(unlocks)} 項成就**"]
+    for unlock in unlocks[:3]:
+        _, title = _split_description(unlock.description)
+        title_text = f" · 稱號「{title}」" if title else ""
+        lines.append(f"{unlock.icon} **{unlock.title}**{title_text}")
+    if len(unlocks) > 3:
+        lines.append(f"另有 {len(unlocks) - 3} 項，請到成就收藏查看。")
     return "\n".join(lines)
 
 
-def build_achievement_embed(user: discord.User, game_name: str | None = None) -> discord.Embed:
-    uid = str(user.id)
-    summary = summarize_game_records(load_data(), uid)
-    unlock_new_achievement_records(uid)
-    records = sync_user_achievement_records(uid, summary)
-    display_name = getattr(user, "display_name", getattr(user, "name", "玩家"))
-    if game_name is None:
-        total = sum(len(v) for v in ACHIEVEMENTS.values())
-        unlocked = sum(sum(1 for a in achievements if a.check(summary.get(game, {}))) for game, achievements in ACHIEVEMENTS.items())
-        embed = discord.Embed(title=f"🏆 {display_name} 的 Achievement", description=f"總進度 **{unlocked}/{total}**。已解鎖成就會寫入 `json/achievements.json`。", color=discord.Color.gold())
-        lines = []
-        for game, achievements in ACHIEVEMENTS.items():
-            done = sum(1 for a in achievements if a.check(summary.get(game, {})))
-            lines.append(f"**{game}**：{done}/{len(achievements)}")
-        embed.add_field(name="遊戲進度", value="\n".join(lines)[:1024], inline=False)
-        return embed
-    stats = summary.get(game_name, {})
-    achievements = ACHIEVEMENTS.get(game_name, [])
-    done = sum(1 for a in achievements if a.check(stats))
-    embed = discord.Embed(title=f"🏆 {display_name}｜{game_name} Achievement", description=f"進度 **{done}/{len(achievements)}**", color=discord.Color.blurple())
-    chunks = []
-    for achievement in achievements:
-        ok = achievement.check(stats)
-        saved = records.get(game_name, {}).get(achievement.key, {}) if isinstance(records.get(game_name, {}), dict) else {}
-        unlocked_at = f"（{saved.get('unlocked_at')}）" if ok and saved.get("unlocked_at") else ""
-        chunks.append(f"{'✅' if ok else '⬛'} {achievement.icon} **{achievement.title}**｜{achievement.description}{unlocked_at}")
-    for index in range(0, len(chunks), 10):
-        embed.add_field(name=f"成就 {index + 1}-{min(index + 10, len(chunks))}", value="\n".join(chunks[index:index + 10])[:1024], inline=False)
-    return embed
+GAME_ICONS = {
+    "骰子決鬥": "🎲",
+    "海盜寶藏2": "🏴‍☠️",
+    "解謎挑戰": "🧠",
+    "賽馬競速": "🐎",
+    "打氣球": "🎈",
+    "拋硬幣挑戰": "🪙",
+    "數字搜尋者2": "🔍",
+    **{f"多人遊戲：{game['name']}": BATTLE_GAME_EMOJIS[key] for key, game in BATTLE_GAMES.items()},
+}
+FILTERS = {"all": "全部成就", "unlocked": "已解鎖", "locked": "待解鎖"}
+PAGE_SIZE = 5
+
+
+def _split_description(description: str) -> tuple[str, str]:
+    requirement, _, title = description.partition("稱號：")
+    return requirement.strip(), title.strip().strip("【】")
+
+
+def _unlock_date(record: dict) -> datetime | None:
+    timestamp = record.get("unlocked_at")
+    if not isinstance(timestamp, str):
+        return None
+    try:
+        date = datetime.fromisoformat(timestamp)
+    except ValueError:
+        return None
+    return date if date.tzinfo else date.replace(tzinfo=timezone.utc)
+
+
+def _progress_bar(done: int, total: int) -> str:
+    filled = done * 10 // total if total else 0
+    return "🟨" * filled + "⬛" * (10 - filled)
 
 
 class AchievementGameSelect(discord.ui.Select):
-    def __init__(self, user: discord.User):
-        self.user = user
-        options = [discord.SelectOption(label="全部遊戲", value="__all__", emoji="🏆")]
-        options += [discord.SelectOption(label=game[:100], value=game[:100], emoji="🎮") for game in ACHIEVEMENTS]
-        super().__init__(placeholder="選擇成就頁面", min_values=1, max_values=1, options=options[:25])
+    def __init__(self, view: AchievementView):
+        self.collection = view
+        options = [discord.SelectOption(label="收藏總覽", value="overview", emoji="🏆", default=True)]
+        for game, achievements in ACHIEVEMENTS.items():
+            options.append(discord.SelectOption(
+                label=game, value=game, emoji=GAME_ICONS[game],
+                description=f"已解鎖 {view.count(game)} / {len(achievements)}",
+            ))
+        super().__init__(placeholder="選擇遊戲", options=options, row=0)
 
-    async def callback(self, interaction: discord.Interaction):
-        if interaction.user.id != self.user.id:
-            await interaction.response.send_message("❌ 這不是你的成就選單。", ephemeral=True)
-            return
+    async def callback(self, interaction: discord.Interaction) -> None:
         selected = self.values[0]
-        await interaction.response.edit_message(embed=build_achievement_embed(self.user, None if selected == "__all__" else selected), view=AchievementView(self.user))
+        self.collection.game = None if selected == "overview" else selected
+        self.collection.filter = "all"
+        self.collection.page = 0
+        await self.collection.update_message(interaction)
+
+
+class AchievementFilterSelect(discord.ui.Select):
+    def __init__(self, view: AchievementView):
+        self.collection = view
+        options = [
+            discord.SelectOption(label=label, value=key, default=key == "all")
+            for key, label in FILTERS.items()
+        ]
+        super().__init__(placeholder="篩選成就", options=options, row=1)
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        self.collection.filter = self.values[0]
+        self.collection.page = 0
+        await self.collection.update_message(interaction)
 
 
 class AchievementView(View):
     def __init__(self, user: discord.User):
         super().__init__(timeout=180)
-        self.add_item(AchievementGameSelect(user))
+        self.user = user
+        self.game: str | None = None
+        self.filter = "all"
+        self.page = 0
+        self.load_collection()
+        self.game_select = AchievementGameSelect(self)
+        self.filter_select = AchievementFilterSelect(self)
+        self.add_item(self.game_select)
+
+    def load_collection(self) -> None:
+        uid = str(self.user.id)
+        self.summary = summarize_game_records(load_data(), uid)
+        self.records = sync_user_achievement_records(uid, self.summary)
+
+    def count(self, game: str) -> int:
+        records = self.records.get(game, {})
+        return sum(achievement.key in records for achievement in ACHIEVEMENTS[game])
+
+    def build_embed(self) -> discord.Embed:
+        if self.game is None:
+            embed = self._overview_embed()
+            self.remove_item(self.filter_select)
+            self.remove_item(self.previous_page)
+            self.remove_item(self.next_page)
+        else:
+            embed = self._game_embed()
+            if self.filter_select not in self.children:
+                self.add_item(self.filter_select)
+                self.add_item(self.previous_page)
+                self.add_item(self.next_page)
+
+        for option in self.game_select.options:
+            option.default = option.value == (self.game or "overview")
+            if option.value in ACHIEVEMENTS:
+                option.description = f"已解鎖 {self.count(option.value)} / {len(ACHIEVEMENTS[option.value])}"
+        for option in self.filter_select.options:
+            option.default = option.value == self.filter
+        embed.set_author(name=self.user.display_name, icon_url=self.user.display_avatar.url)
+        return embed
+
+    def _overview_embed(self) -> discord.Embed:
+        total = sum(map(len, ACHIEVEMENTS.values()))
+        counts = {game: self.count(game) for game in ACHIEVEMENTS}
+        done = sum(counts.values())
+        embed = discord.Embed(
+            title="🏆 成就收藏",
+            description=f"**已解鎖 {done} / {total}**  ·  {done / total:.1%}\n{_progress_bar(done, total)}",
+            color=0xD4A64C,
+        )
+        solo, multiplayer = [], []
+        recent = []
+        for game, achievements in ACHIEVEMENTS.items():
+            short_name = game.removeprefix("多人遊戲：")
+            group = solo if short_name == game else multiplayer
+            group.append(f"{GAME_ICONS[game]} {short_name} · **{counts[game]}/{len(achievements)}**")
+            records = self.records.get(game, {})
+            for achievement in achievements:
+                date = _unlock_date(records.get(achievement.key, {}))
+                if date is not None:
+                    recent.append((date, short_name, achievement))
+        embed.add_field(name="單人遊戲", value="\n".join(solo), inline=True)
+        embed.add_field(name="多人遊戲", value="\n".join(multiplayer), inline=True)
+        if recent:
+            recent.sort(key=lambda entry: entry[0], reverse=True)
+            lines = [
+                f"{achievement.icon} **{achievement.title}** · {game} · {discord.utils.format_dt(date, 'R')}"
+                for date, game, achievement in recent[:3]
+            ]
+            embed.add_field(name="最近解鎖", value="\n".join(lines), inline=False)
+        embed.set_footer(text="從選單挑選遊戲，查看個別成就和解鎖進度。")
+        return embed
+
+    def _game_embed(self) -> discord.Embed:
+        game = self.game
+        achievements = ACHIEVEMENTS[game]
+        records = self.records.get(game, {})
+        stats = self.summary.get(game, {})
+        done = self.count(game)
+        visible = [
+            achievement for achievement in achievements
+            if self.filter == "all" or (achievement.key in records) == (self.filter == "unlocked")
+        ]
+        total_pages = max(1, (len(visible) + PAGE_SIZE - 1) // PAGE_SIZE)
+        self.page = min(self.page, total_pages - 1)
+        self.previous_page.disabled = self.page == 0
+        self.next_page.disabled = self.page == total_pages - 1
+        embed = discord.Embed(
+            title=f"{GAME_ICONS[game]} {game.removeprefix('多人遊戲：')}",
+            description=f"**已解鎖 {done} / {len(achievements)}**\n{_progress_bar(done, len(achievements))}",
+            color=0xD4A64C if done == len(achievements) else 0x5865F2,
+        )
+        start = self.page * PAGE_SIZE
+        for achievement in visible[start:start + PAGE_SIZE]:
+            requirement, title = _split_description(achievement.description)
+            lines = [requirement]
+            if title:
+                lines.append(f"稱號 · **{title}**")
+            if achievement.key in records:
+                date = _unlock_date(records[achievement.key])
+                lines.append(f"✅ 已解鎖 · {discord.utils.format_dt(date, 'D')}" if date else "✅ 已解鎖")
+            else:
+                progress = achievement.progress(stats, records)
+                lines.append(f"🔒 {progress.text}")
+            embed.add_field(name=f"{achievement.icon} {achievement.title}", value="\n".join(lines), inline=False)
+        if not visible:
+            embed.add_field(
+                name="尚未解鎖任何成就" if self.filter == "unlocked" else "已完成全部成就",
+                value="從篩選選單切換，查看其他成就。",
+                inline=False,
+            )
+        embed.set_footer(text=f"{FILTERS[self.filter]} · 第 {self.page + 1} / {total_pages} 頁")
+        return embed
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        return interaction.user.id == self.user.id
+
+    async def update_message(self, interaction: discord.Interaction) -> None:
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
+    @discord.ui.button(label="上一頁", style=discord.ButtonStyle.secondary, row=2)
+    async def previous_page(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        self.page = max(0, self.page - 1)
+        await self.update_message(interaction)
+
+    @discord.ui.button(label="下一頁", style=discord.ButtonStyle.secondary, row=2)
+    async def next_page(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        self.page += 1
+        await self.update_message(interaction)
+
+    @discord.ui.button(label="更新進度", style=discord.ButtonStyle.secondary, row=2)
+    async def refresh(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        self.load_collection()
+        await self.update_message(interaction)

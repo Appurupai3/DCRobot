@@ -1,36 +1,38 @@
 from __future__ import annotations
 
+from collections import Counter
+from dataclasses import dataclass
 import random
 
+from Multiplayer.games import GREEDY_DICE_SET_BONUSES, GREEDY_DICE_SINGLE_POINTS
 from dcrbot.battle import BattleMatch
 
 
+@dataclass(frozen=True)
+class GreedyDiceScore:
+    face: int
+    count: int
+    single_points: int
+    set_bonus: int
+
+
+def greedy_dice_scores(rolls: list[int]) -> list[GreedyDiceScore]:
+    counts = Counter(rolls)
+    scores = []
+    for face in range(1, 7):
+        count = counts[face]
+        single_points = GREEDY_DICE_SINGLE_POINTS.get(face, 0) * count
+        set_bonus = GREEDY_DICE_SET_BONUSES.get(min(count, 6), 0)
+        if single_points or set_bonus:
+            scores.append(GreedyDiceScore(face, count, single_points, set_bonus))
+    return scores
+
+
 def score_greedy_roll(rolls: list[int]) -> tuple[int, int, int]:
-    """Return gained score, scoring dice count, and multiplier placeholder for a greedy dice roll."""
-
-    add_values = {1: 100, 5: 50}
-    counts = {i: rolls.count(i) for i in range(1, 7)}
-
-    add_sum = sum(add_values.get(face, 0) * count for face, count in counts.items())
-
-    set_bonus = 0
-    scoring_dice = sum(count for face, count in counts.items() if add_values.get(face, 0) > 0)
-
-    for face, count in counts.items():
-        if count >= 3:
-            if count == 3:
-                set_bonus += 300
-            elif count == 4:
-                set_bonus += 500
-            elif count == 5:
-                set_bonus += 1500
-            elif count >= 6:
-                set_bonus += 3000
-            scoring_dice += count if face not in add_values else 0
-
-    gained = add_sum + set_bonus
-
-    return gained, scoring_dice, 1
+    """Return total points, scoring dice count, and the multiplier placeholder."""
+    scores = greedy_dice_scores(rolls)
+    points = sum(score.single_points + score.set_bonus for score in scores)
+    return points, sum(score.count for score in scores), 1
 
 
 def resolve_random_contest(match: BattleMatch) -> tuple[list[int], str]:

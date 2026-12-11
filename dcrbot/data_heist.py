@@ -9,6 +9,7 @@ import discord
 from discord.ui import Button, Modal, TextInput, View
 
 from dcrbot.achievements import format_achievement_unlock_text, unlock_new_achievement_records
+from dcrbot.game_rules import GameRulesButton
 from dcrbot.storage import append_game_record, load_data, open_account, save_data
 
 
@@ -109,6 +110,7 @@ class CoinFlipChallengeView(View):
         self.ended = False
         self.message: discord.Message | None = None
         self.set_post_game_buttons(enabled=False)
+        self.add_item(GameRulesButton("拋硬幣挑戰", row=0))
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id != self.user.id:
@@ -126,20 +128,13 @@ class CoinFlipChallengeView(View):
     def finish_buttons(self) -> None:
         self.set_post_game_buttons(enabled=True)
 
-    def current_status(self) -> str:
-        if self.ended:
-            return "✅ 遊戲已結束，可選擇再來一次或返回主畫面。"
-        if self.ai_first:
-            return "🤖 AI 先選，已公開它的 3 連組合；請選擇你的 3 個正反面。"
-        return "🧑 玩家先選；你選完後，AI 會用你的第 2 枚反轉放第 1 枚，並接上你的第 1、2 枚。"
-
     def build_embed(self, status_text: str) -> discord.Embed:
         embed = discord.Embed(title="🪙 拋硬幣挑戰", description=status_text, color=discord.Color.gold())
         embed.add_field(name="下注", value=f"${self.bet_amount}", inline=True)
         embed.add_field(name="先選方", value="AI" if self.ai_first else "玩家", inline=True)
-        embed.add_field(name="玩家組合", value=format_coin_sequence(self.player_sequence), inline=False)
-        ai_value = format_coin_sequence(self.ai_sequence) if self.ai_sequence else "等待玩家選完後由 AI 反制"
-        embed.add_field(name="AI 組合", value=ai_value, inline=False)
+        embed.add_field(name="玩家組合", value=format_coin_sequence(self.player_sequence), inline=True)
+        ai_value = format_coin_sequence(self.ai_sequence) if self.ai_sequence else "待選"
+        embed.add_field(name="AI 組合", value=ai_value, inline=True)
 
         if self.tosses:
             toss_text = " ".join(COIN_FACE_EMOJIS[face] for face in self.tosses[-24:])
@@ -147,8 +142,6 @@ class CoinFlipChallengeView(View):
                 toss_text = "... " + toss_text
             embed.add_field(name=f"投擲紀錄（共 {len(self.tosses)} 次）", value=toss_text, inline=False)
 
-        embed.add_field(name="規則", value=self.current_status(), inline=False)
-        embed.set_footer(text="哪個 3 連組合先在連續投擲中出現，該方獲勝；玩家勝利可拿回 3 倍下注。")
         return embed
 
     async def resolve_game(self, interaction: discord.Interaction) -> None:

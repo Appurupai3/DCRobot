@@ -12,6 +12,7 @@ from discord.ui import Button, Modal, Select, TextInput, View
 from PIL import Image, ImageDraw, ImageFont
 
 from dcrbot.achievements import format_achievement_unlock_text, unlock_new_achievement_records
+from dcrbot.game_rules import GameRulesButton
 from dcrbot.etching_stamps import (
     NUMBER_SEARCHER2_STAMPS,
     newly_earned_stamp_keys,
@@ -1110,6 +1111,7 @@ class NumberSearcherView(View):
         self.add_advanced_buttons()
         self.configure_guess_button()
         self.add_multiplier_select()
+        self.add_item(GameRulesButton(self.game_name, row=2))
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         custom_id = interaction.data.get("custom_id") if isinstance(interaction.data, dict) else None
@@ -1349,6 +1351,7 @@ class NumberSearcherView(View):
 
         lobby_button.callback = lobby_callback
         self.add_item(lobby_button)
+        self.add_item(GameRulesButton(self.game_name, row=0))
 
     async def spend_wallet(self, user: discord.User, cost: int) -> str | None:
         await open_account(user)
@@ -1438,19 +1441,18 @@ class NumberSearcherView(View):
             embed.add_field(name="難度", value=f"N{self.difficulty}", inline=True)
             if self.negative_modifier:
                 embed.add_field(name="負面詞條", value=f"【{self.negative_modifier}】", inline=True)
-        embed.add_field(name="倍率", value=f"{self.multiplier} 倍", inline=True)
-        embed.add_field(name="猜測次數 n1", value=str(self.guess_count), inline=True)
-        embed.add_field(name="下次猜數字費用", value=f"${self.guess_cost()}", inline=True)
-        embed.add_field(name="線索使用次數 n", value=str(self.clue_count), inline=True)
-        embed.add_field(name="下次一般線索費用", value=f"${self.clue_cost()}", inline=True)
-        embed.add_field(name="隨機線索費用", value=f"${self.random_clue_cost()}", inline=True)
-        embed.add_field(name="猜中獎金", value=f"${self.guess_reward()}", inline=True)
-        embed.add_field(name="已花費", value=f"${self.total_spent}", inline=True)
+        embed.add_field(name="本局", value=f"{self.multiplier} 倍 · 已花 ${self.total_spent:,}", inline=True)
         if self.ended:
             embed.add_field(name="本局營利", value=format_money_delta(self.settlement_profit()), inline=True)
-        recent_history = self.history[-8:] or ["尚未有任何紀錄。"]
-        embed.add_field(name="紀錄", value="\n".join(recent_history), inline=False)
-        embed.set_footer(text="下拉選單可在首次消費前選倍率；費用與猜中獎金都會乘上倍率。")
+        else:
+            embed.add_field(name="猜中獎金", value=f"${self.guess_reward():,}", inline=True)
+            embed.add_field(
+                name=f"下次費用 · 已猜 {self.guess_count} 次 · 已取 {self.clue_count} 次線索",
+                value=f"猜測 ${self.guess_cost():,} · 一般線索 ${self.clue_cost():,} · 隨機線索 ${self.random_clue_cost():,}",
+                inline=False,
+            )
+        if self.history:
+            embed.add_field(name="最近紀錄", value="\n".join(self.history[-3:])[:1024], inline=False)
         file = discord.File(render_number_searcher_board(self, reveal=reveal), filename="number_searcher.png")
         embed.set_image(url="attachment://number_searcher.png")
         return embed, file
@@ -2129,9 +2131,7 @@ class NumberSearcher2DifficultyView(View):
                 await interaction.response.send_message(f"🔒 N{level} 尚未解鎖，請先通過 N{level - 1}。", ephemeral=True)
                 return
             view = NumberSearcher2View(interaction.user, self.menu_builder, difficulty=level)
-            embed, file = view.build_embed_and_file(
-                f"已選擇 N{level}：{number_searcher2_description(level)}\n購買線索後推理答案，通關後解鎖下一級。"
-            )
+            embed, file = view.build_embed_and_file(f"N{level} · 搜尋開始")
             await interaction.response.edit_message(embed=embed, attachments=[file], view=view)
             view.message = interaction.message
             self.stop()
@@ -2140,7 +2140,7 @@ class NumberSearcher2DifficultyView(View):
         self.add_item(select)
 
     def add_guide_button(self) -> None:
-        button = Button(label="線索與難度說明", style=discord.ButtonStyle.secondary, emoji="📘", row=1)
+        button = Button(label="規則說明", style=discord.ButtonStyle.secondary, emoji="📖", row=1)
 
         async def callback(interaction: discord.Interaction):
             await interaction.response.send_message(
@@ -2486,12 +2486,9 @@ def build_number_searcher2_difficulty_embed(user: discord.User) -> discord.Embed
     unlocked = get_number_searcher2_unlocked(str(user.id))
     embed = discord.Embed(
         title="🔢 數字搜尋者2 難度選擇",
-        description=f"目前解鎖到 N{unlocked}。通過目前最高難度後會解鎖下一級。",
+        description=f"已開放 N0～N{unlocked} · 選擇難度開始。",
         color=discord.Color.dark_teal(),
     )
-    for level in range(NUMBER_SEARCHER2_MAX_DIFFICULTY + 1):
-        status = "✅ 已解鎖" if level <= unlocked else "🔒 未解鎖"
-        embed.add_field(name=f"N{level}｜{status}", value=number_searcher2_description(level), inline=False)
     return embed
 
 
@@ -2609,27 +2606,26 @@ def render_number_searcher_board(view: NumberSearcherView, *, reveal: bool = Fal
         x = start_x + index * 200
         y = 140
         digit_mark = view.digit_marks[index] if not reveal else []
-        marked_colors = view.color_marks[index] if not reveal else []
-        marked_shape = view.shape_marks[index] if not reveal else None
         if reveal:
-            fill = COLOR_RGB[slot_colors(view.colors[index])[0]]
+            colors = list(slot_colors(view.colors[index]))
+            shape = view.shapes[index] if view.has_shapes else None
             outline = (245, 245, 245)
             text = str(view.secret[index])
             text_fill = (20, 24, 30)
         else:
-            fill = COLOR_RGB[marked_colors[0]] if len(marked_colors) == 1 else (100, 108, 118)
-            outline = (245, 245, 245) if marked_colors or marked_shape else (170, 178, 188)
+            colors = view.color_marks[index]
+            shape = view.shape_marks[index]
+            outline = (245, 245, 245) if colors or shape else (170, 178, 188)
             text = str(digit_mark[0]) if len(digit_mark) == 1 else "?"
-            text_fill = (20, 24, 30) if marked_colors else (245, 245, 245)
-        if reveal and view.has_shapes:
-            draw_filled_shape(draw, view.shapes[index], (x + 75, y + 76), 70, fill, outline)
-        elif marked_shape:
-            if marked_colors:
-                draw_split_shape(image, draw, marked_shape, (x + 75, y + 76), 70, marked_colors, outline)
+            text_fill = (20, 24, 30) if colors else (245, 245, 245)
+        fill = (100, 108, 118)
+        if shape:
+            if colors:
+                draw_split_shape(image, draw, shape, (x + 75, y + 76), 70, colors, outline)
             else:
-                draw_filled_shape(draw, marked_shape, (x + 75, y + 76), 70, fill, outline)
-        elif marked_colors:
-            draw_split_rounded_rectangle(image, draw, (x, y, x + 150, y + 150), 18, marked_colors, outline)
+                draw_filled_shape(draw, shape, (x + 75, y + 76), 70, fill, outline)
+        elif colors:
+            draw_split_rounded_rectangle(image, draw, (x, y, x + 150, y + 150), 18, colors, outline)
         else:
             draw.rounded_rectangle((x, y, x + 150, y + 150), radius=18, fill=fill, outline=outline, width=4)
         bbox = draw.textbbox((0, 0), text, font=box_font)
@@ -2637,8 +2633,8 @@ def render_number_searcher_board(view: NumberSearcherView, *, reveal: bool = Fal
         multi_mark_text = "".join(str(digit) for digit in digit_mark) if len(digit_mark) > 1 else ""
         if multi_mark_text:
             mark_bbox = draw.textbbox((0, 0), multi_mark_text, font=body_font, stroke_width=1)
-            mark_fill = (20, 24, 30) if marked_colors else (245, 245, 245)
-            mark_stroke = (245, 245, 245) if marked_colors else (20, 24, 30)
+            mark_fill = (20, 24, 30) if colors else (245, 245, 245)
+            mark_stroke = (245, 245, 245) if colors else (20, 24, 30)
             # Multi-digit candidate marks sit at the top of the tile/marked shape
             # so they stay visually associated with that slot without colliding
             # with the slot label below. Use a stroke to make the marker bold:

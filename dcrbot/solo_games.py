@@ -13,6 +13,7 @@ from PIL import Image, ImageDraw, ImageFont
 from collections.abc import Callable
 
 from dcrbot.achievements import format_achievement_unlock_text, unlock_new_achievement_records
+from dcrbot.game_rules import GameRulesButton
 from dcrbot.storage import append_game_record, load_data, open_account, save_data
 
 
@@ -203,6 +204,7 @@ class BalloonPumpView(View):
         self.message: discord.Message | None = None
         self._survived_30_percent = False
         self.set_post_game_buttons(enabled=False)
+        self.add_item(GameRulesButton("打氣球", row=0))
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id != self.user.id:
@@ -257,7 +259,6 @@ class BalloonPumpView(View):
             embed.add_field(name="結算", value="頭像已炸裂，本局無法領獎。", inline=False)
         else:
             embed.add_field(name="最高獎金", value="已達 500 倍！系統會自動結算。", inline=False)
-        embed.set_footer(text="爆炸會失去下注金並扣醫藥費；最多打氣 11 次，成功可拿 500 倍獎金。")
         embed.set_image(url="attachment://balloon.png")
 
         image_bytes = await render_balloon_avatar(self.user, self.pumps, burst=self.burst)
@@ -601,11 +602,11 @@ async def run_horse_race(interaction: discord.Interaction, user: discord.User, a
         return "🟩" * filled_segments + "⬛" * empty_segments
 
     progress_msg = await interaction.followup.send(
-        content="🏇 三匹賽馬出閘準備中...", ephemeral=True
+        content="🏇 準備出閘", ephemeral=True, wait=True,
     )
 
     def build_status(round_idx: int) -> str:
-        lines = [f"第 {round_idx} 段進度 (每格代表 5m)："]
+        lines = [f"🏇 第 {round_idx} 段 · 每格 5m"]
         for i in range(3):
             lines.append(f"{names[i]} | {build_bar(positions[i])} {positions[i]}m")
         return "\n".join(lines)
@@ -671,25 +672,22 @@ async def run_horse_race(interaction: discord.Interaction, user: discord.User, a
     save_data(users)
     achievement_text = format_achievement_unlock_text(unlock_new_achievement_records(uid, "賽馬競速"))
 
-    race_embed = discord.Embed(title="🐎 賽馬競速結果", color=discord.Color.green())
+    race_embed = discord.Embed(
+        title="🐎 賽馬競速 · 結果", description=result_text, color=discord.Color.green(),
+    )
+    race_embed.add_field(name="你的選擇", value=f"{pick}. {names[user_idx]}", inline=True)
+    race_embed.add_field(name="錢包", value=f"${balance:,}", inline=True)
+    race_embed.add_field(
+        name="最終賽況", value="\n".join(f"{name} · {distance}m" for name, distance in zip(names, positions)),
+        inline=False,
+    )
     if achievement_text:
         race_embed.add_field(name="🏆 成就解鎖", value=achievement_text, inline=False)
-    race_embed.add_field(name="你的選擇", value=f"{pick}. {names[user_idx]}", inline=True)
-    race_embed.add_field(name="冠軍", value=f"{names[winner_idx]}", inline=True)
-    race_embed.add_field(name="賽況回顧", value="\n".join(log_lines), inline=False)
 
-    segment_view = "\n".join(
-        f"{names[i]} | {build_bar(positions[i])} {positions[i]}m" for i in range(3)
-    )
-    race_embed.add_field(name="十四格賽道視覺", value=segment_view, inline=False)
-
-    await progress_msg.edit(content=build_status(round_idx))
-
-    await interaction.followup.send(
-        content=f"{result_text}\n目前錢包餘額：${balance}",
+    await progress_msg.edit(
+        content=None,
         embed=race_embed,
         view=HorseRacePostGameView(user, menu_builder, amount, pick),
-        ephemeral=True,
     )
 
 
@@ -697,6 +695,7 @@ async def run_horse_race(interaction: discord.Interaction, user: discord.User, a
 class HorseRacePostGameView(View):
     def __init__(self, user: discord.User, menu_builder: Callable | None = None, bet_amount: int | None = None, horse_choice: int | None = None):
         super().__init__(timeout=180)
+        self.add_item(GameRulesButton("賽馬競速", row=0))
         self.author_id = user.id
         self.user = user
         self.menu_builder = menu_builder

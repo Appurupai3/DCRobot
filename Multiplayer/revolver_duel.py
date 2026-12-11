@@ -109,6 +109,7 @@ class RevolverDuelView(View):
     async def on_timeout(self) -> None:
         if not self.match.active:
             return
+        self.match.active = False
         alive = self.living_players()
         winners = alive if alive else []
         payout_text = distribute_winnings(self.match, winners)
@@ -119,18 +120,11 @@ class RevolverDuelView(View):
             value="\n".join(f"<@{uid}> {self.hp_bar(self.hp[uid])} ({self.hp[uid]})" for uid in self.match.participants),
             inline=False,
         )
-        if self.message:
-            for child in self.children:
-                child.disabled = True
-            await self.message.edit(embed=summary, view=self)
-        await finalize_battle(self.match, payout_text)
+        self.stop()
+        await finalize_battle(self.match, payout_text, result_message=self.message, result_embed=summary)
 
     def build_status_embed(self) -> discord.Embed:
-        desc = (
-            "3 實 2 空的彈巢，輪流選擇對方或自己開槍；自己中空包彈可多一回合。\n"
-            "每 2 回合自動抽一個道具（可累積）：🔍 看子彈、🔪 下一發傷害加倍、⛓️ 讓對方跳過、🍺 退掉當前子彈。"
-        )
-        embed = discord.Embed(title="🔫 命運左輪：死之交涉", description=desc, color=discord.Color.dark_red())
+        embed = discord.Embed(title="🔫 命運左輪：死之交涉", color=discord.Color.dark_red())
         status_lines = [
             f"<@{uid}> 血量 {self.hp_bar(self.hp[uid])} ({self.hp[uid]})｜道具：{self.inventory_text(uid)}"
             for uid in self.match.participants
@@ -150,6 +144,9 @@ class RevolverDuelView(View):
             await self.message.edit(embed=self.build_status_embed(), view=self)
 
     async def end_duel(self, reason: str = "決鬥結束"):
+        if not self.match.active:
+            return
+        self.match.active = False
         for child in self.children:
             child.disabled = True
         alive = self.living_players()
@@ -164,9 +161,8 @@ class RevolverDuelView(View):
         result.add_field(name="結算", value=payout_text, inline=False)
         if self.turn_log:
             result.add_field(name="行動紀錄", value="\n".join(self.turn_log), inline=False)
-        if self.message:
-            await self.message.edit(embed=result, view=self)
-        await finalize_battle(self.match, payout_text)
+        self.stop()
+        await finalize_battle(self.match, payout_text, result_message=self.message, result_embed=result)
 
     async def advance_turn(self):
         turns = 0

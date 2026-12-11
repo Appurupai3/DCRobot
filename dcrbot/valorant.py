@@ -10,6 +10,7 @@ from typing import Any, Awaitable, Callable, Optional
 import discord
 from discord.ui import Button, View, Modal, TextInput
 
+from dcrbot.game_rules import GameRulesButton
 from dcrbot.storage import append_game_record, load_data, save_data
 
 
@@ -658,7 +659,8 @@ def build_valorant_embed(game: ValorantTacticsGame, status_text: str) -> discord
     status_text = clip_status(status_text.split("\n"))
     embed = discord.Embed(title="🎯 特戰棋盤：1v3", color=discord.Color.teal())
     embed.description = game.render_map()
-    embed.add_field(name="狀態", value=status_text or "--", inline=False)
+    if status_text:
+        embed.add_field(name="最近行動", value=status_text, inline=False)
     plant_status = "未下包"
     if game.spike_planted and game.plant_turn is not None:
         plant_status = f"已下包（經過 {max(0, game.turn - game.plant_turn)} 回合）"
@@ -678,12 +680,11 @@ def build_valorant_embed(game: ValorantTacticsGame, status_text: str) -> discord
         [f"{idx + 1}:{max(0, enemy['hp'])}HP" for idx, enemy in enumerate(game.enemies)]
     )
     embed.add_field(
-        name="資訊",
+        name=f"第 {game.turn} 回合 · {plant_status}",
         value=(
-            f"你 {game.player_hp} HP｜敵人存活 {len([e for e in game.enemies if e['hp']>0])}/{len(game.enemies)} ({enemy_hp_line})｜移動力 {game.moves_left} / 3\n"
-            f"回合 {game.turn}｜{plant_status}｜技能一次性使用\n"
-            f"裝備技能：{', '.join(skill_names)}\n"
-            f"視野：{'可直接攻擊' if game.player_can_attack() else '暫時看不到敵人'}"
+            f"玩家 {game.player_hp} HP · 移動 {game.moves_left}/3 · "
+            f"{'可攻擊' if game.player_can_attack() else '無攻擊視野'}\n"
+            f"敵方 {enemy_hp_line} · 技能 {'、'.join(skill_names) or '已用完'}"
         ),
         inline=False,
     )
@@ -712,6 +713,7 @@ class ValorantGameView(View):
         self.message: discord.Message | None = None
         self.skill_select = SkillUseSelect(self)
         self.add_item(self.skill_select)
+        self.add_item(GameRulesButton("特戰棋盤", row=3))
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id != self.author_id:
@@ -739,6 +741,7 @@ class ValorantGameView(View):
         lobby_btn.callback = lobby_callback
         self.add_item(replay_btn)
         self.add_item(lobby_btn)
+        self.add_item(GameRulesButton("特戰棋盤", row=0))
 
     async def replay(self, interaction: discord.Interaction) -> None:
         new_select = ValorantSkillSelectView(interaction.user, self.menu_builder)
@@ -992,26 +995,11 @@ class SkillUseSelect(discord.ui.Select):
 
 
 def build_valorant_intro_embed() -> discord.Embed:
-    intro = discord.Embed(
+    return discord.Embed(
         title="🎯 特戰棋盤：1v3",
-        description=(
-            "15x13 戰術棋盤，選擇 3 個技能後與三名電腦對戰。\n"
-            "兩名敵人防守兩個下包點，右下還有一名支援。勝利：擊殺全部或下包後撐 10 回合；"
-            "失敗：未下包超過 20 回合或爆能器遭拆除（你倒下後仍可等待爆炸/拆除結果）。"
-        ),
+        description="選擇 3 個技能開始。",
         color=discord.Color.teal(),
     )
-    intro.add_field(
-        name="圖例",
-        value="⬜ 地面｜⬛ 掩體｜🟦 你｜🟥 敵人｜💠 爆能器｜☁️ 煙霧｜❄️ 緩速",
-        inline=False,
-    )
-    intro.add_field(
-        name="技能",
-        value="煙霧阻擋視線｜閃光讓敵人下回合無法攻擊｜緩速 6x6 減速｜束縛讓敵人無法移動｜傳送可在 6x6 內選點位移（技能一次性）",
-        inline=False,
-    )
-    return intro
 
 
 class ValorantSkillSelectView(View):
@@ -1019,6 +1007,7 @@ class ValorantSkillSelectView(View):
         super().__init__(timeout=180)
         self.author_id = user.id
         self.menu_builder = menu_builder
+        self.add_item(GameRulesButton("特戰棋盤", row=1))
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id != self.author_id:

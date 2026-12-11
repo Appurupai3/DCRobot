@@ -9,6 +9,7 @@ import discord
 from discord.ui import Button, View, Modal, TextInput
 
 from dcrbot.achievements import format_achievement_unlock_text, unlock_new_achievement_records
+from dcrbot.game_rules import GameRulesButton
 from dcrbot.storage import append_game_record, load_data, open_account, save_data
 
 
@@ -75,6 +76,7 @@ class PuzzleGuessView(View):
         self.seen_1a3b = False
         self.seen_3a0b = False
         self.unique_guess_count = 0
+        self.add_item(GameRulesButton("解謎挑戰"))
 
 
     def show_post_game_buttons(self) -> None:
@@ -92,6 +94,7 @@ class PuzzleGuessView(View):
         lobby_btn.callback = lobby_callback
         self.add_item(replay_btn)
         self.add_item(lobby_btn)
+        self.add_item(GameRulesButton("解謎挑戰", row=0))
 
     async def replay(self, interaction: discord.Interaction) -> None:
         if not self.resolved:
@@ -298,10 +301,9 @@ def puzzle_reward_multiplier(attempt: int) -> float:
 
 def build_puzzle_embed(view: PuzzleGuessView, status_text: str) -> discord.Embed:
     embed = discord.Embed(title="🧩 解謎挑戰 (2A2B)", color=discord.Color.purple())
-    embed.description = "在 8 次內猜出 4 個不重複的數字，次數越多獎勵倍率逐步下降！"
+    embed.description = status_text
     embed.add_field(name="下注金額", value=f"${view.bet_amount}", inline=True)
     embed.add_field(name="剩餘次數", value=f"{view.max_attempts - view.attempts}", inline=True)
-    embed.add_field(name="狀態", value=status_text, inline=False)
     if view.history:
         embed.add_field(name="猜測紀錄", value="\n".join(view.history), inline=False)
     return embed

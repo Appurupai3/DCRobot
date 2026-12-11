@@ -5,7 +5,8 @@ from io import BytesIO
 import discord
 from PIL import Image, ImageOps
 
-from Multiplayer.games import BATTLE_GAME_EMOJIS, BATTLE_GAME_RULES, get_battle_game_max_players
+from Multiplayer.games import BATTLE_GAME_EMOJIS, GOMOKU_HOST_ORDERS, get_battle_game_max_players
+from dcrbot.achievements import unlock_new_achievement_records
 from dcrbot.battle import BATTLE_GAMES, BattleMatch, active_battles
 from dcrbot.storage import append_game_record, load_data, save_data
 
@@ -66,33 +67,21 @@ def format_battle_game_list() -> str:
     return "\n".join(f"• {info['name']}: {info['desc']}" for info in BATTLE_GAMES.values())
 
 
-def build_battle_rule_text(game_key: str) -> str:
-    game_info = BATTLE_GAMES.get(game_key, {})
-    return BATTLE_GAME_RULES.get(game_key, game_info.get("desc", "此遊戲尚未設定詳細說明。"))
-
-
 def build_battle_embed(match: BattleMatch, status_text: str) -> discord.Embed:
     game_info = BATTLE_GAMES.get(match.game_key, {"name": match.game_key, "desc": ""})
     emoji = BATTLE_GAME_EMOJIS.get(match.game_key, "⚔️")
     embed = discord.Embed(
         title=f"{emoji} 戰局 #{match.id}｜{game_info['name']}",
+        description=status_text,
         color=discord.Color.orange(),
     )
     max_players = get_battle_game_max_players(match.game_key)
-    room_label = "多人下注房間" if max_players > 2 else "雙人下注房間"
-    embed.description = (
-        f"╭── **{room_label}** ──╮\n"
-        "加入房間會立即扣除下注金；開局前由房主取消可全額退回。\n"
-        "開局後依本局規則結算，勝者取得彩池，平手則退回下注。\n"
-        "╰────────────────╯"
-    )
-    participant_mentions = "、".join(f"<@{uid}>" for uid in match.participants) or "尚無"
-    embed.add_field(name="💰 每人下注", value=f"`${match.bet}` 金幣", inline=True)
-    embed.add_field(name="🏆 目前彩池", value=f"`${match.pot}` 金幣", inline=True)
-    embed.add_field(name="👥 房間人數", value=f"`{len(match.participants)}/{max_players}`", inline=True)
-    embed.add_field(name="🎮 參戰者", value=participant_mentions, inline=False)
-    embed.add_field(name=f"📖 {game_info['name']}玩法說明", value=build_battle_rule_text(match.game_key), inline=False)
-    embed.set_footer(text=f"狀態：{status_text}")
+    players = "、".join(f"<@{uid}>" for uid in match.participants)
+    embed.add_field(name="每人下注", value=f"${match.bet:,}", inline=True)
+    embed.add_field(name="彩池", value=f"${match.pot:,}", inline=True)
+    if match.game_key == "gomoku" and match.active and not match.started:
+        embed.add_field(name="房主持棋", value=GOMOKU_HOST_ORDERS[match.gomoku_host_order], inline=True)
+    embed.add_field(name=f"玩家 · {len(match.participants)}/{max_players}", value=players, inline=False)
     return embed
 
 
@@ -105,7 +94,8 @@ def refund_contributions(match: BattleMatch):
 
 
 def distribute_winnings(match: BattleMatch, winners: list[int]) -> str:
-    game_name = BATTLE_GAMES.get(match.game_key, {}).get("name", match.game_key)
+    game_label = BATTLE_GAMES.get(match.game_key, {}).get("name", match.game_key)
+    game_name = f"多人遊戲：{game_label}"
     users = load_data()
 
     if not winners:
@@ -115,7 +105,7 @@ def distribute_winnings(match: BattleMatch, winners: list[int]) -> str:
             append_game_record(
                 users,
                 str(uid),
-                game_name=f"多人遊戲：{game_name}",
+                game_name=game_name,
                 result="平手退還",
                 bet=amount,
                 delta=0,
@@ -123,7 +113,7 @@ def distribute_winnings(match: BattleMatch, winners: list[int]) -> str:
                 details="戰局平手，已退回下注。",
             )
         save_data(users)
-        return "戰局平手，已退回所有下注。"
+        return "戰局平手，已退回所有下注。" + _battle_achievement_text(match, game_name)
 
     share = match.pot // len(winners)
     remainder = match.pot - (share * len(winners))
@@ -140,7 +130,7 @@ def distribute_winnings(match: BattleMatch, winners: list[int]) -> str:
         append_game_record(
             users,
             str(uid),
-            game_name=f"多人遊戲：{game_name}",
+            game_name=game_name,
             result="勝利" if is_winner else "失敗",
             bet=contribution,
             delta=gain - contribution,
@@ -150,15 +140,57 @@ def distribute_winnings(match: BattleMatch, winners: list[int]) -> str:
     save_data(users)
 
     winner_text = "、".join(f"<@{uid}>" for uid in winners)
-    return f"🎉 {winner_text} 贏得彩池 ${match.pot}！每人分得約 ${share}。"
+    return (
+        f"🎉 {winner_text} 贏得彩池 ${match.pot}！每人分得約 ${share}。"
+        + _battle_achievement_text(match, game_name)
+    )
 
 
-async def finalize_battle(match: BattleMatch, status_text: str):
+def _battle_achievement_text(match: BattleMatch, game_name: str) -> str:
+    lines = []
+    for uid in match.contributions:
+        unlocks = unlock_new_achievement_records(str(uid), game_name)
+        if unlocks:
+            first = unlocks[0]
+            more = f" 等 {len(unlocks)} 項成就" if len(unlocks) > 1 else ""
+            lines.append(f"<@{uid}> · {first.icon} **{first.title}**{more}")
+    return "\n\n🏆 **新解鎖**\n" + "\n".join(lines) if lines else ""
+
+
+async def finalize_battle(
+    match: BattleMatch,
+    status_text: str,
+    *,
+    replay: bool = True,
+    result_message: discord.Message | None = None,
+    result_embed: discord.Embed | None = None,
+    attachments: list[discord.File] | None = None,
+) -> None:
+    from dcrbot.multiplayer import BattlePostGameView, BattleRulesView
+
     match.active = False
     active_battles.pop(match.id, None)
-    if match.message:
-        embed = build_battle_embed(match, status_text)
+    if replay and result_message:
+        embed = result_embed or (result_message.embeds[0] if result_message.embeds else build_battle_embed(match, status_text))
+        view = BattlePostGameView(match)
+        view.message = result_message
+        embed = view.with_options(embed)
         try:
-            await match.message.edit(embed=embed, view=None)
-        except Exception:
-            pass
+            if attachments is None:
+                await result_message.edit(embed=embed, view=view)
+            else:
+                await result_message.edit(embed=embed, view=view, attachments=attachments)
+            replay = False
+        except discord.HTTPException:
+            view.stop()
+
+    if match.message and match.message != result_message:
+        embed = build_battle_embed(match, status_text)
+        view = BattlePostGameView(match) if replay else BattleRulesView(match.game_key)
+        if isinstance(view, BattlePostGameView):
+            view.message = match.message
+            embed = view.with_options(embed)
+        try:
+            await match.message.edit(embed=embed, view=view)
+        except discord.HTTPException:
+            view.stop()

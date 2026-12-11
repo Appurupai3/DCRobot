@@ -16,6 +16,7 @@ from PIL import Image, ImageDraw, ImageFilter, ImageFont
 from dcrbot.pirate import PirateWordEntry, pirate_translation, random_pirate_word_entry
 from dcrbot.solo_games import fetch_avatar_image, load_display_font
 from dcrbot.achievements import format_achievement_unlock_text, unlock_new_achievement_records
+from dcrbot.game_rules import GameRulesButton
 from dcrbot.storage import append_game_record, load_data, open_account, save_data
 
 
@@ -111,6 +112,7 @@ class PirateGuessView(View):
         self.alphabet = list(string.ascii_uppercase)
         self.struggle_frame = 0
         self.visual_mode = visual_mode
+        self.game_name = "海盜寶藏2" if visual_mode else "海盜寶藏"
         self.avatar_image = avatar_image
         self.menu_builder = menu_builder
         self.build_letter_buttons()
@@ -125,7 +127,9 @@ class PirateGuessView(View):
         self.clear_items()
         if self.resolved:
             self.add_post_game_buttons()
+            self.add_item(GameRulesButton(self.game_name, row=0))
             return
+        self.add_item(GameRulesButton(self.game_name, row=4))
 
         page_size = 13
         start = self.current_page * page_size
@@ -279,6 +283,7 @@ class PirateGuessView(View):
 
         solved = self.unique_letters.issubset(self.guessed)
         out_of_steps = len(self.wrong) >= self.max_wrong
+        achievement_text = ""
 
         if solved:
             users = load_data()
@@ -290,7 +295,7 @@ class PirateGuessView(View):
             append_game_record(
                 users,
                 uid,
-                game_name="海盜寶藏2" if self.visual_mode else "海盜寶藏",
+                game_name=self.game_name,
                 result="成功",
                 bet=self.bet_amount,
                 delta=reward,
@@ -299,13 +304,11 @@ class PirateGuessView(View):
                 extra_stats={"wrong_total": len(self.wrong), "pirate_last_chance_win": 1 if self.game_name == "海盜寶藏2" and len(self.wrong) == self.max_wrong - 1 else 0, "pirate_perfect_win": 1 if self.game_name == "海盜寶藏2" and len(self.wrong) == 0 else 0, "pirate_long_word_win": 1 if self.game_name == "海盜寶藏2" and len(self.secret_word) > 9 else 0, "pirate_blind_win": 1 if self.game_name == "海盜寶藏2" and len(self.guessed) <= len(self.unique_letters) else 0},
             )
             save_data(users)
-            achievement_text = format_achievement_unlock_text(unlock_new_achievement_records(uid, "海盜寶藏2" if self.visual_mode else "海盜寶藏"))
+            achievement_text = format_achievement_unlock_text(unlock_new_achievement_records(uid, self.game_name))
             status = (
                 f"🎉 你解開了 {self.secret_word}（{pirate_translation(self.secret_word)}）！返還下注 ${self.bet_amount} 並獲得 ${reward}"
                 f"（獎勵倍率 {reward_multiplier:.2f}x）。"
             )
-            if achievement_text:
-                status += f"\n\n{achievement_text}"
             self.resolved = True
         elif out_of_steps:
             users = load_data()
@@ -316,7 +319,7 @@ class PirateGuessView(View):
             append_game_record(
                 users,
                 uid,
-                game_name="海盜寶藏2" if self.visual_mode else "海盜寶藏",
+                game_name=self.game_name,
                 result="失敗",
                 bet=self.bet_amount,
                 delta=-(self.bet_amount + penalty),
@@ -325,7 +328,7 @@ class PirateGuessView(View):
                 extra_stats={"wrong_total": len(self.wrong), "pirate_final_miss_loss": 1 if self.game_name == "海盜寶藏2" and len(self.wrong) >= self.max_wrong else 0},
             )
             save_data(users)
-            achievement_text = format_achievement_unlock_text(unlock_new_achievement_records(uid, "海盜寶藏2" if self.visual_mode else "海盜寶藏"))
+            achievement_text = format_achievement_unlock_text(unlock_new_achievement_records(uid, self.game_name))
             status = (
                 f"💀 海盜落水了！答案是 {self.secret_word}（{pirate_translation(self.secret_word)}），"
                 f"額外被鯊魚咬走 ${penalty}。"
@@ -337,7 +340,7 @@ class PirateGuessView(View):
                 child.disabled = True
 
         self.build_letter_buttons()
-        await edit_pirate_message(interaction, self, status_text=status)
+        await edit_pirate_message(interaction, self, status_text=status, achievement_text=achievement_text)
 
 
     async def on_timeout(self) -> None:
@@ -347,11 +350,12 @@ class PirateGuessView(View):
         self.build_letter_buttons()
         users = load_data()
         uid = str(self.author_id)
+        achievement_text = ""
         if uid in users:
             append_game_record(
                 users,
                 uid,
-                game_name="海盜寶藏2" if self.visual_mode else "海盜寶藏",
+                game_name=self.game_name,
                 result="逾時",
                 bet=self.bet_amount,
                 delta=-self.bet_amount,
@@ -360,8 +364,11 @@ class PirateGuessView(View):
                 extra_stats={"wrong_total": len(self.wrong), "pirate_final_miss_loss": 1 if self.game_name == "海盜寶藏2" and len(self.wrong) >= self.max_wrong else 0},
             )
             save_data(users)
+            achievement_text = format_achievement_unlock_text(unlock_new_achievement_records(uid, self.game_name))
         if self.message:
-            embed, file = build_pirate_display(self, status_text="⏰ 時間到，此局結束。")
+            embed, file = build_pirate_display(
+                self, status_text="⏰ 時間到，此局結束。", achievement_text=achievement_text
+            )
             if file is None:
                 await self.message.edit(embed=embed, view=self)
             else:
@@ -472,8 +479,10 @@ def pirate_answer_reveal(view: PirateGuessView) -> str:
     return f"{view.secret_word}（{translation}｜{view.category_name}）"
 
 
-async def edit_pirate_message(interaction: discord.Interaction, view: PirateGuessView, *, status_text: str) -> None:
-    embed, file = build_pirate_display(view, status_text=status_text)
+async def edit_pirate_message(
+    interaction: discord.Interaction, view: PirateGuessView, *, status_text: str, achievement_text: str = ""
+) -> None:
+    embed, file = build_pirate_display(view, status_text=status_text, achievement_text=achievement_text)
     edit_kwargs = {"embed": embed, "view": view}
     if file is not None:
         edit_kwargs["attachments"] = [file]
@@ -486,8 +495,12 @@ async def edit_pirate_message(interaction: discord.Interaction, view: PirateGues
         await interaction.followup.edit_message(message_id=view.message.id, **edit_kwargs)
 
 
-def build_pirate_display(view: PirateGuessView, *, status_text: str) -> tuple[discord.Embed, discord.File | None]:
+def build_pirate_display(
+    view: PirateGuessView, *, status_text: str, achievement_text: str = ""
+) -> tuple[discord.Embed, discord.File | None]:
     embed = build_pirate_embed(view, status_text=status_text)
+    if achievement_text:
+        embed.add_field(name="本局成就", value=achievement_text, inline=False)
     if not view.visual_mode:
         return embed, None
 
@@ -826,10 +839,7 @@ def render_pirate_board(view: PirateGuessView, *, status_text: str) -> discord.F
 def build_pirate_embed(view: PirateGuessView, *, status_text: str) -> discord.Embed:
     title = "🗺️ 單人猜字：海盜寶藏2" if view.visual_mode else "🏴‍☠️ 單人猜字：海盜寶藏"
     embed = discord.Embed(title=title, color=discord.Color.dark_gold())
-    if view.visual_mode:
-        embed.description = "玩法與海盜寶藏相同；下方 Pillow 圖會顯示玩家被吊在海面上，右下角有鯊魚等著吃，失敗時會變成碎片。"
-    else:
-        embed.description = "猜出隱藏的英文單字，錯 6 次海盜就會落水餵鯊魚！"
+    embed.description = status_text
     embed.add_field(name="下注金額", value=f"${view.bet_amount}", inline=True)
     embed.add_field(name="剩餘容錯", value=f"{view.max_wrong - len(view.wrong)} 次", inline=True)
     embed.add_field(name="目前題目", value=f"`{pirate_word_progress(view)}`", inline=False)
@@ -837,7 +847,7 @@ def build_pirate_embed(view: PirateGuessView, *, status_text: str) -> discord.Em
     embed.add_field(name="猜測紀錄", value=pirate_word_bank_hint(view), inline=False)
     if not view.visual_mode:
         embed.add_field(name="跳板狀態", value=pirate_stage_art(view), inline=False)
-    embed.add_field(name="答案揭曉", value=pirate_answer_reveal(view), inline=False)
-    embed.set_footer(text=status_text)
+    if view.resolved:
+        embed.add_field(name="答案", value=pirate_answer_reveal(view), inline=False)
     return embed
 
